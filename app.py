@@ -1,0 +1,292 @@
+import json
+import os
+import secrets
+import sqlite3
+from datetime import date, datetime, timedelta
+from functools import wraps
+from pathlib import Path
+
+from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
+from io import BytesIO
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = os.environ.get("CALORIE_DB", str(BASE_DIR / "calories.sqlite3"))
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-this-before-deploying")
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys = ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(_exc):
+    conn = g.pop("db", None)
+    if conn:
+        conn.close()
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript("""
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+      display_name TEXT NOT NULL, calorie_goal INTEGER NOT NULL DEFAULT 2000,
+      protein_goal INTEGER NOT NULL DEFAULT 100, water_goal INTEGER NOT NULL DEFAULT 8,
+      preferences TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS foods (
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, serving TEXT NOT NULL DEFAULT '1 serving', calories INTEGER NOT NULL,
+      protein REAL NOT NULL DEFAULT 0, carbs REAL NOT NULL DEFAULT 0, fat REAL NOT NULL DEFAULT 0,
+      UNIQUE(user_id, name)
+    );
+    CREATE TABLE IF NOT EXISTS entries (
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      food_id INTEGER REFERENCES foods(id) ON DELETE SET NULL,
+      food_name TEXT NOT NULL, meal TEXT NOT NULL, servings REAL NOT NULL,
+      calories INTEGER NOT NULL, protein REAL NOT NULL, carbs REAL NOT NULL, fat REAL NOT NULL,
+      eaten_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS water (
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      amount_ml INTEGER NOT NULL DEFAULT 250, drank_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS recipes (
+      id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, ingredients TEXT NOT NULL DEFAULT '', instructions TEXT NOT NULL DEFAULT '',
+      servings INTEGER NOT NULL DEFAULT 1, calories INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS entries_user_date ON entries(user_id, eaten_at);
+    CREATE INDEX IF NOT EXISTS water_user_date ON water(user_id, drank_at);
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+@app.before_request
+def csrf_token():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(24)
+    if request.method == "POST":
+        token = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
+        if not token or not secrets.compare_digest(token, session.get("csrf", "")):
+            abort(400, "Invalid or missing CSRF token")
+
+
+@app.context_processor
+def inject_globals():
+    return {"csrf_token": session.get("csrf", ""), "today": date.today().isoformat()}
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not session.get("user_id"):
+            return redirect(url_for("login", next=request.path))
+        return fn(*args, **kwargs)
+    return wrapped
+
+
+def uid():
+    return session["user_id"]
+
+
+def totals(day=None):
+    day = day or date.today().isoformat()
+    row = db().execute("SELECT COALESCE(SUM(calories),0) calories, COALESCE(SUM(protein),0) protein, COALESCE(SUM(carbs),0) carbs, COALESCE(SUM(fat),0) fat FROM entries WHERE user_id=? AND substr(eaten_at,1,10)=?", (uid(), day)).fetchone()
+    water = db().execute("SELECT COALESCE(SUM(amount_ml),0) amount FROM water WHERE user_id=? AND substr(drank_at,1,10)=?", (uid(), day)).fetchone()["amount"]
+    return {**dict(row), "water_ml": water}
+
+
+@app.route("/")
+def index():
+    return redirect(url_for("dashboard" if session.get("user_id") else "login"))
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        name = request.form.get("name", "").strip()[:80]
+        password = request.form.get("password", "")
+        if not name or "@" not in email or len(password) < 8:
+            flash("Add your name, a valid email, and a password of at least 8 characters.", "error")
+        else:
+            try:
+                # PBKDF2 works with the system Python/OpenSSL builds that may lack scrypt.
+                cur = db().execute("INSERT INTO users(email,password_hash,display_name) VALUES(?,?,?)", (email, generate_password_hash(password, method="pbkdf2:sha256"), name))
+                db().commit()
+                session.clear(); session["user_id"] = cur.lastrowid; session["csrf"] = secrets.token_urlsafe(24)
+                return redirect(url_for("dashboard"))
+            except sqlite3.IntegrityError:
+                flash("That email already has an account. Try signing in.", "error")
+    return render_template("auth.html", mode="signup")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = db().execute("SELECT * FROM users WHERE email=?", (request.form.get("email", "").strip().lower(),)).fetchone()
+        if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
+            session.clear(); session["user_id"] = user["id"]; session["csrf"] = secrets.token_urlsafe(24)
+            return redirect(url_for("dashboard"))
+        flash("Email or password was not recognized.", "error")
+    return render_template("auth.html", mode="login")
+
+
+@app.post("/logout")
+@login_required
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    user = db().execute("SELECT * FROM users WHERE id=?", (uid(),)).fetchone()
+    day = request.args.get("date", date.today().isoformat())
+    try: datetime.strptime(day, "%Y-%m-%d")
+    except ValueError: day = date.today().isoformat()
+    summary = totals(day)
+    entries = db().execute("SELECT * FROM entries WHERE user_id=? AND substr(eaten_at,1,10)=? ORDER BY eaten_at DESC", (uid(), day)).fetchall()
+    water_entries = db().execute("SELECT * FROM water WHERE user_id=? AND substr(drank_at,1,10)=? ORDER BY drank_at DESC", (uid(), day)).fetchall()
+    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid(),)).fetchall()
+    days = [(date.fromisoformat(day) - timedelta(days=i)).isoformat() for i in range(6,-1,-1)]
+    weekly = []
+    for d in days:
+        row = db().execute("SELECT COALESCE(SUM(calories),0) n FROM entries WHERE user_id=? AND substr(eaten_at,1,10)=?", (uid(), d)).fetchone()
+        weekly.append({"date": d, "label": date.fromisoformat(d).strftime("%a"), "calories": row["n"]})
+    return render_template("dashboard.html", user=user, selected_day=day, summary=summary, entries=entries, water_entries=water_entries, foods=foods, weekly=weekly)
+
+
+@app.route("/foods", methods=["GET", "POST"])
+@login_required
+def foods_page():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        if not name: flash("Food name is required.", "error")
+        else:
+            try:
+                db().execute("INSERT INTO foods(user_id,name,serving,calories,protein,carbs,fat) VALUES(?,?,?,?,?,?,?)", (uid(), name, request.form.get("serving", "1 serving")[:80], max(0,int(request.form.get("calories",0))), max(0,float(request.form.get("protein",0))), max(0,float(request.form.get("carbs",0))), max(0,float(request.form.get("fat",0)))))
+                db().commit(); flash("Food saved to your library.", "success")
+            except sqlite3.IntegrityError: flash("A food with that name is already saved.", "error")
+        return redirect(url_for("foods_page"))
+    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid(),)).fetchall()
+    return render_template("foods.html", foods=foods)
+
+
+@app.post("/foods/<int:food_id>/delete")
+@login_required
+def delete_food(food_id):
+    db().execute("DELETE FROM foods WHERE id=? AND user_id=?", (food_id, uid())); db().commit()
+    flash("Food removed. Existing diary entries are kept.", "success")
+    return redirect(url_for("foods_page"))
+
+
+@app.post("/entries")
+@login_required
+def add_entry():
+    food = db().execute("SELECT * FROM foods WHERE id=? AND user_id=?", (request.form.get("food_id"), uid())).fetchone()
+    try: servings = float(request.form.get("servings", 1))
+    except ValueError: servings = 0
+    if not food or not (0 < servings <= 100):
+        flash("Choose a saved food and a serving amount above zero.", "error")
+    else:
+        stamp = request.form.get("eaten_at") or datetime.now().strftime("%Y-%m-%dT%H:%M")
+        db().execute("INSERT INTO entries(user_id,food_id,food_name,meal,servings,calories,protein,carbs,fat,eaten_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (uid(),food["id"],food["name"],request.form.get("meal","Snack"),servings,round(food["calories"]*servings),food["protein"]*servings,food["carbs"]*servings,food["fat"]*servings,stamp)); db().commit()
+        flash("Diary entry added.", "success")
+    return redirect(url_for("dashboard", date=(request.form.get("eaten_at", "")[:10] or date.today().isoformat())))
+
+
+@app.post("/entries/<int:entry_id>/delete")
+@login_required
+def delete_entry(entry_id):
+    db().execute("DELETE FROM entries WHERE id=? AND user_id=?", (entry_id,uid())); db().commit()
+    flash("Diary entry deleted.", "success")
+    return redirect(request.referrer or url_for("dashboard"))
+
+
+@app.route("/settings", methods=["GET", "POST"])
+@login_required
+def settings():
+    if request.method == "POST":
+        db().execute("UPDATE users SET calorie_goal=?,protein_goal=?,water_goal=?,preferences=? WHERE id=?", (max(500,min(10000,int(request.form.get("calorie_goal",2000)))),max(0,min(500,int(request.form.get("protein_goal",100)))),max(1,min(30,int(request.form.get("water_goal",8)))),json.dumps({"units":request.form.get("units","metric"),"diet":request.form.get("diet",""),"allergies":request.form.get("allergies","")}),uid())); db().commit()
+        flash("Settings saved.", "success"); return redirect(url_for("settings"))
+    user = db().execute("SELECT * FROM users WHERE id=?",(uid(),)).fetchone()
+    return render_template("settings.html", user=user, prefs=json.loads(user["preferences"] or "{}"))
+
+
+@app.post("/water")
+@login_required
+def add_water():
+    try: amount = int(request.form.get("amount_ml",250))
+    except ValueError: amount = 0
+    if not 1 <= amount <= 5000: flash("Enter water between 1 and 5000 ml.", "error")
+    else:
+        day = request.form.get("day", date.today().isoformat())
+        try: datetime.strptime(day, "%Y-%m-%d")
+        except ValueError: day = date.today().isoformat()
+        db().execute("INSERT INTO water(user_id,amount_ml,drank_at) VALUES(?,?,?)", (uid(),amount,f"{day}T12:00")); db().commit(); flash("Water logged.", "success")
+    return redirect(url_for("dashboard", date=request.form.get("day", date.today().isoformat())))
+
+
+@app.post("/water/<int:water_id>/delete")
+@login_required
+def delete_water(water_id):
+    db().execute("DELETE FROM water WHERE id=? AND user_id=?",(water_id,uid())); db().commit(); return redirect(url_for("dashboard"))
+
+
+@app.route("/recipes", methods=["GET", "POST"])
+@login_required
+def recipes_page():
+    if request.method == "POST":
+        db().execute("INSERT INTO recipes(user_id,name,ingredients,instructions,servings,calories) VALUES(?,?,?,?,?,?)",(uid(),request.form.get("name","").strip(),request.form.get("ingredients",""),request.form.get("instructions",""),max(1,int(request.form.get("servings",1))),max(0,int(request.form.get("calories",0))))); db().commit(); flash("Recipe saved.","success"); return redirect(url_for("recipes_page"))
+    recipes=db().execute("SELECT * FROM recipes WHERE user_id=? ORDER BY name COLLATE NOCASE",(uid(),)).fetchall()
+    return render_template("recipes.html", recipes=recipes)
+
+
+@app.post("/recipes/<int:recipe_id>/delete")
+@login_required
+def delete_recipe(recipe_id):
+    db().execute("DELETE FROM recipes WHERE id=? AND user_id=?",(recipe_id,uid())); db().commit(); return redirect(url_for("recipes_page"))
+
+
+@app.route("/export")
+@login_required
+def export_data():
+    payload = {}
+    for table in ("foods", "entries", "water", "recipes"):
+        payload[table] = [dict(r) for r in db().execute(f"SELECT * FROM {table} WHERE user_id=?",(uid(),)).fetchall()]
+    return send_file(BytesIO(json.dumps(payload,indent=2).encode("utf-8")),as_attachment=True,download_name="calorie-data.json",mimetype="application/json")
+
+
+@app.get("/api/summary")
+@login_required
+def api_summary():
+    day=request.args.get("date",date.today().isoformat())
+    try: datetime.strptime(day,"%Y-%m-%d")
+    except ValueError: return jsonify(error="date must be YYYY-MM-DD"),400
+    return jsonify(date=day,**totals(day))
+
+
+@app.get("/api/foods")
+@login_required
+def api_foods():
+    rows=db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE",(uid(),)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1",port=int(os.environ.get("PORT",5000)),debug=os.environ.get("FLASK_DEBUG")=="1")

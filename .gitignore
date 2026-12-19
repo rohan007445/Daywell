@@ -1,0 +1,11 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+calories.sqlite3
+calories.sqlite3-*
+export-*.json
+.env
+.env.*
+!.env.example
+.vercel/
