@@ -2,6 +2,10 @@ import json
 import os
 import secrets
 import sqlite3
+import base64
+import math
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -14,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("CALORIE_DB", str(BASE_DIR / "calories.sqlite3"))
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-this-before-deploying")
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
 
 
 def db():
@@ -286,6 +290,160 @@ def api_summary():
 def api_foods():
     rows=db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE",(uid(),)).fetchall()
     return jsonify([dict(r) for r in rows])
+
+
+def read_openai_output(response_data):
+    chunks = []
+    for output in response_data.get("output", []):
+        if output.get("type") != "message":
+            continue
+        for part in output.get("content", []):
+            if part.get("type") == "output_text":
+                chunks.append(part.get("text", ""))
+    return response_data.get("output_text") or "".join(chunks)
+
+
+@app.post("/api/food-photo-estimate")
+@login_required
+def food_photo_estimate():
+    if request.form.get("consent") != "yes":
+        return jsonify(error="Please consent before sending the photo for analysis."), 400
+    photo = request.files.get("photo")
+    if not photo or not photo.filename:
+        return jsonify(error="Choose or take a food photo first."), 400
+    raw = photo.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        return jsonify(error="The image is too large. Choose one under 8 MB."), 413
+    signatures = (("image/jpeg", b"\xff\xd8\xff"), ("image/png", b"\x89PNG\r\n\x1a\n"))
+    mime = next((kind for kind, signature in signatures if raw.startswith(signature)), None)
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    if not mime:
+        return jsonify(error="Use a JPEG, PNG, or WebP image."), 400
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        return jsonify(error="Photo estimates are not configured yet. Set OPENAI_API_KEY on the server, then restart the app."), 503
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "items": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "food_name": {"type": "string"},
+                    "portion": {"type": "string"},
+                    "estimated_grams": {"type": "integer"},
+                    "calories": {"type": "integer"},
+                    "calories_low": {"type": "integer"},
+                    "calories_high": {"type": "integer"},
+                    "protein_g": {"type": "number"},
+                    "carbs_g": {"type": "number"},
+                    "fat_g": {"type": "number"}
+                },
+                "required": ["food_name", "portion", "estimated_grams", "calories", "calories_low", "calories_high", "protein_g", "carbs_g", "fat_g"],
+                "additionalProperties": False
+            }, "maxItems": 6},
+            "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+            "notes": {"type": "string"}
+        },
+        "required": ["items", "confidence", "notes"],
+        "additionalProperties": False
+    }
+    prompt = (
+        "Estimate the visible foods in this meal photo for a personal food diary. "
+        "Return up to six distinct visible items. For each, estimate one visible portion, grams, calories, and macros. "
+        "Use a plausible calorie range (low/high); calories is the midpoint. Do not claim laboratory accuracy or infer hidden ingredients. "
+        "Mention uncertainty such as oil, dressing, recipe, or scale in notes. If no food is clearly visible, return an empty items array and explain."
+    )
+    payload = {
+        "model": os.environ.get("OPENAI_VISION_MODEL", "gpt-6.3-astra"),
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", "detail": "high"}
+        ]}],
+        "text": {"format": {"type": "json_schema", "name": "food_photo_estimate", "strict": True, "schema": schema}},
+        "max_output_tokens": 1200
+    }
+    req = urllib.request.Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode("utf-8"), headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=45) as response:
+            model_data = json.loads(response.read().decode("utf-8"))
+        estimate = json.loads(read_openai_output(model_data))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return jsonify(error="The photo analysis service rejected its server key. Check OPENAI_API_KEY."), 502
+        if exc.code == 429:
+            return jsonify(error="The photo analysis service is busy or its usage limit was reached. Try again later."), 503
+        return jsonify(error="The photo could not be analyzed right now. Try again shortly."), 502
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return jsonify(error="The photo analysis did not return a usable estimate. Try a clearer photo."), 502
+
+    if not isinstance(estimate, dict):
+        return jsonify(error="The photo analysis did not return a usable estimate. Try a clearer photo."), 502
+    cleaned = []
+    for item in estimate.get("items", [])[:6]:
+        name = str(item.get("food_name", "")).strip()[:100]
+        if not name:
+            continue
+        try:
+            calories = max(0, min(5000, int(item.get("calories", 0))))
+            low = max(0, min(calories, int(item.get("calories_low", calories))))
+            high = max(calories, min(10000, int(item.get("calories_high", calories))))
+            grams = max(0, min(5000, int(item.get("estimated_grams", 0))))
+            protein = max(0.0, min(500.0, float(item.get("protein_g", 0))))
+            carbs = max(0.0, min(1000.0, float(item.get("carbs_g", 0))))
+            fat = max(0.0, min(500.0, float(item.get("fat_g", 0))))
+            if not all(math.isfinite(x) for x in (protein, carbs, fat)):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        cleaned.append({"food_name": name, "portion": str(item.get("portion", "one visible portion"))[:100], "estimated_grams": grams, "calories": calories, "calories_low": low, "calories_high": high, "protein_g": round(protein, 1), "carbs_g": round(carbs, 1), "fat_g": round(fat, 1)})
+    return jsonify(items=cleaned, confidence=estimate.get("confidence", "low"), notes=str(estimate.get("notes", ""))[:500])
+
+
+@app.post("/entries/photo")
+@login_required
+def add_photo_entries():
+    try:
+        items = json.loads(request.form.get("foods_json", "[]"))
+    except (TypeError, json.JSONDecodeError):
+        items = []
+    if not isinstance(items, list) or not 1 <= len(items) <= 6:
+        flash("Analyze a photo with visible food before adding it to your diary.", "error")
+        return redirect(url_for("dashboard"))
+    day = request.form.get("day", date.today().isoformat())
+    try: datetime.strptime(day, "%Y-%m-%d")
+    except ValueError: day = date.today().isoformat()
+    meal = request.form.get("meal", "Snack")
+    if meal not in ("Breakfast", "Lunch", "Dinner", "Snack"):
+        meal = "Snack"
+    conn = db()
+    added = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("food_name", "")).strip()[:100]
+        if not name:
+            continue
+        try:
+            calories = max(0, min(5000, int(item.get("calories", 0))))
+            protein = max(0.0, min(500.0, float(item.get("protein_g", 0))))
+            carbs = max(0.0, min(1000.0, float(item.get("carbs_g", 0))))
+            fat = max(0.0, min(500.0, float(item.get("fat_g", 0))))
+            if not all(math.isfinite(x) for x in (protein, carbs, fat)):
+                continue
+        except (TypeError, ValueError, OverflowError):
+            continue
+        portion = str(item.get("portion", "estimated portion")).strip()[:100]
+        label = f"{name} · {portion} (photo estimate)"
+        conn.execute("INSERT INTO entries(user_id,food_name,meal,servings,calories,protein,carbs,fat,eaten_at) VALUES(?,?,?,?,?,?,?,?,?)", (uid(), label, meal, 1, calories, protein, carbs, fat, f"{day}T12:00"))
+        added += 1
+    conn.commit()
+    if not added:
+        flash("No valid food estimates were found to add.", "error")
+        return redirect(url_for("dashboard", date=day))
+    flash("Photo estimate added to your diary. Nutrition values are approximate.", "success")
+    return redirect(url_for("dashboard", date=day))
 
 
 if __name__ == "__main__":

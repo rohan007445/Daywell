@@ -13,9 +13,13 @@ SECRET_KEY="replace-with-a-long-random-value" python app.py
 
 Then open http://127.0.0.1:5000. The SQLite database is created as `calories.sqlite3` beside `app.py`. Set `CALORIE_DB` to choose another path. Use `SECRET_KEY` in any shared or hosted deployment; the fallback key is for local development only.
 
+## Food photo estimates
+
+The dashboard can take or upload a JPEG, PNG, or WebP photo, ask a vision model for visible foods and approximate portions, let the user edit the estimates, and then add each item to the diary. Before the image is sent, the user must consent to sending it to OpenAI. Daywell does not save the uploaded photo. Set `OPENAI_API_KEY` in the server environment to enable analysis; optionally set `OPENAI_VISION_MODEL` (defaults to `gpt-6.3-astra`). OpenAI API access and usage may require a separately configured API account. Estimates are approximate and should be reviewed before saving.
+
 ## Storage and integrations
 
-SQLite makes this version persistent and easy to run locally. A hosted instance can use a managed PostgreSQL database; hosting Flask on a web service is the simplest path. Firebase is also possible, but it would need a deliberate migration to Firebase Auth and Firestore rather than mixing both data models. `/api/summary` and `/api/foods` provide authenticated JSON reads. Samsung Health and other health platforms are not connected yet; their data access requires an authorized platform connector and credentials. No external health data is currently collected.
+SQLite makes this version persistent and easy to run locally. A hosted instance can use a managed PostgreSQL database; hosting Flask on a web service is the simplest path. Firebase is also possible, but it would need a deliberate migration to Firebase Auth and Firestore rather than mixing both data models. `/api/summary` and `/api/foods` provide authenticated JSON reads. Samsung Health and other health platforms are not connected yet; their data access requires an authorized platform connector and credentials. Food photos are only sent to OpenAI after the user checks the consent box; photo analysis requires `OPENAI_API_KEY` and no external health-platform data is collected.
 
 ## Included workflows
 
