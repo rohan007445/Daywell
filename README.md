@@ -1,6 +1,6 @@
 # Daywell calorie tracker
 
-A self-hosted Flask app with account signup/login, a personal food library, meal diary, daily calorie and nutrient totals, a seven-day trend, water logging, recipes, personal targets, and JSON export. Data is persisted in SQLite and scoped to the signed-in account.
+A Flask app with account signup/login, a personal food library, meal diary, daily calorie and nutrient totals, a seven-day trend, water logging, recipes, personal targets, and JSON export. Data is scoped to the signed-in account and stored in SQLite locally or PostgreSQL when hosted.
 
 ## Run locally
 
@@ -11,7 +11,15 @@ pip install -r requirements.txt
 SECRET_KEY="replace-with-a-long-random-value" python app.py
 ```
 
-Then open http://127.0.0.1:5000. The SQLite database is created as `calories.sqlite3` beside `app.py`. Set `CALORIE_DB` to choose another path. Use `SECRET_KEY` in any shared or hosted deployment; the fallback key is for local development only.
+Then open http://127.0.0.1:5000. The SQLite database is created as `calories.sqlite3` beside `app.py`. Set `CALORIE_DB` to choose another path. Local development defaults to SQLite; setting `DATABASE_URL` switches the app to PostgreSQL. Use `SECRET_KEY` in any shared or hosted deployment; the fallback key is for local development only.
+
+## Deploy to Vercel
+
+Vercel detects the Flask application in `app.py`. Import the Daywell GitHub repository into Vercel and set the project root to the directory containing `app.py` and `requirements.txt`. Do not set the root to an `outputs` directory. Static files are in `public/`, which Vercel serves as assets.
+
+Before deploying for real users, connect a hosted PostgreSQL database and add its connection string as `DATABASE_URL` in Vercel's project environment variables. Add a long, random `SECRET_KEY` there too, then deploy. Vercel's function filesystem is not persistent, so the local SQLite database must not be used for hosted user data. The hosted database starts empty; the local `calories.sqlite3` file is not copied or uploaded. Deployments without `DATABASE_URL` show a setup error instead of storing data in a temporary SQLite file.
+
+Food photo analysis works when Daywell runs locally beside Ollama. It is not available from the Vercel deployment because the hosted function cannot connect to Ollama on your Mac. A public photo estimator needs a model endpoint reachable by Vercel or a browser-based model.
 
 ## Food photo estimates
 
@@ -23,7 +31,7 @@ To enable photo analysis, install Ollama and download the free `gemma3:4b` visio
 ollama pull gemma3:4b
 ```
 
-Open the Ollama app so its local service is running, then start Daywell. The app uses `gemma3:4b` by default; set `OLLAMA_VISION_MODEL` if you have a different local vision model installed. This avoids API usage charges, but requires local disk space and model-capable memory. Photo analysis works when Flask and Ollama run on the same computer; it will not work from a Vercel deployment that cannot reach your local Ollama service.
+Open the Ollama app so its local service is running, then start Daywell. The app uses `gemma3:4b` by default; set `OLLAMA_VISION_MODEL` if you have a different local vision model installed. This avoids API usage charges, but requires local disk space and model-capable memory. Photo analysis works when Flask and Ollama run on the same computer; it will not work from a Vercel deployment that cannot reach your Ollama service. `OLLAMA_BASE_URL` can point to a model API reachable by the server.
 
 ## Storage and integrations
 

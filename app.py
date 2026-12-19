@@ -14,18 +14,85 @@ from flask import Flask, abort, flash, g, jsonify, redirect, render_template, re
 from io import BytesIO
 from werkzeug.security import check_password_hash, generate_password_hash
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # PostgreSQL support is installed in deployment requirements.
+    psycopg = None
+    dict_row = None
+
 BASE_DIR = Path(__file__).resolve().parent
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL")
+if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+VERCEL_WITHOUT_DATABASE = bool(os.environ.get("VERCEL")) and not DATABASE_URL
+VERCEL_SETUP_ERRORS = []
+if os.environ.get("VERCEL"):
+    if not DATABASE_URL:
+        VERCEL_SETUP_ERRORS.append("DATABASE_URL")
+    if not os.environ.get("SECRET_KEY"):
+        VERCEL_SETUP_ERRORS.append("SECRET_KEY")
 DB_PATH = os.environ.get("CALORIE_DB", str(BASE_DIR / "calories.sqlite3"))
 app = Flask(__name__)
+app.static_folder = str(BASE_DIR / "public")
+app.static_url_path = ""
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-this-before-deploying")
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
 
 
+class PostgresCursor:
+    """Small compatibility layer for the sqlite-style queries used in this app."""
+
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self._lastrowid = None
+
+    def execute(self, query, params=()):
+        sql = query.replace("?", "%s")
+        if sql.lstrip().upper().startswith("INSERT") and " RETURNING " not in sql.upper():
+            sql = sql.rstrip().rstrip(";") + " RETURNING id"
+            self._lastrowid = "pending"
+        self.cursor.execute(sql, params)
+        return self
+
+    @property
+    def lastrowid(self):
+        if self._lastrowid == "pending":
+            row = self.cursor.fetchone()
+            self._lastrowid = row["id"] if row else None
+        return self._lastrowid
+
+    def fetchone(self):
+        return self.cursor.fetchone()
+
+    def fetchall(self):
+        return self.cursor.fetchall()
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, query, params=()):
+        return PostgresCursor(self.connection.cursor()).execute(query, params)
+
+    def commit(self):
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        if DATABASE_URL:
+            if psycopg is None:
+                raise RuntimeError("PostgreSQL support is missing. Install the requirements from requirements.txt.")
+            g.db = PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row))
+        else:
+            g.db = sqlite3.connect(DB_PATH)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys = ON")
     return g.db
 
 
@@ -37,6 +104,48 @@ def close_db(_exc):
 
 
 def init_db():
+    if VERCEL_WITHOUT_DATABASE:
+        return
+    if DATABASE_URL:
+        conn = PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row))
+        schema = """
+        CREATE TABLE IF NOT EXISTS users (
+          id BIGSERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
+          display_name TEXT NOT NULL, calorie_goal INTEGER NOT NULL DEFAULT 2000,
+          protein_goal INTEGER NOT NULL DEFAULT 100, water_goal INTEGER NOT NULL DEFAULT 8,
+          preferences TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS foods (
+          id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, serving TEXT NOT NULL DEFAULT '1 serving', calories INTEGER NOT NULL,
+          protein DOUBLE PRECISION NOT NULL DEFAULT 0, carbs DOUBLE PRECISION NOT NULL DEFAULT 0,
+          fat DOUBLE PRECISION NOT NULL DEFAULT 0, UNIQUE(user_id, name)
+        );
+        CREATE TABLE IF NOT EXISTS entries (
+          id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          food_id BIGINT REFERENCES foods(id) ON DELETE SET NULL, food_name TEXT NOT NULL,
+          meal TEXT NOT NULL, servings DOUBLE PRECISION NOT NULL, calories INTEGER NOT NULL,
+          protein DOUBLE PRECISION NOT NULL, carbs DOUBLE PRECISION NOT NULL, fat DOUBLE PRECISION NOT NULL,
+          eaten_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS water (
+          id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          amount_ml INTEGER NOT NULL DEFAULT 250, drank_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS recipes (
+          id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, ingredients TEXT NOT NULL DEFAULT '', instructions TEXT NOT NULL DEFAULT '',
+          servings INTEGER NOT NULL DEFAULT 1, calories INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS entries_user_date ON entries(user_id, eaten_at);
+        CREATE INDEX IF NOT EXISTS water_user_date ON water(user_id, drank_at);
+        """
+        for statement in schema.split(";"):
+            if statement.strip():
+                conn.connection.execute(statement)
+        conn.commit()
+        conn.close()
+        return
     conn = sqlite3.connect(DB_PATH)
     conn.executescript("""
     PRAGMA foreign_keys = ON;
@@ -80,6 +189,8 @@ init_db()
 
 @app.before_request
 def csrf_token():
+    if VERCEL_SETUP_ERRORS and request.endpoint != "static":
+        abort(503, "Set these Vercel environment variables to enable Daywell: " + ", ".join(VERCEL_SETUP_ERRORS) + ".")
     if "csrf" not in session:
         session["csrf"] = secrets.token_urlsafe(24)
     if request.method == "POST":
@@ -133,7 +244,7 @@ def signup():
                 db().commit()
                 session.clear(); session["user_id"] = cur.lastrowid; session["csrf"] = secrets.token_urlsafe(24)
                 return redirect(url_for("dashboard"))
-            except sqlite3.IntegrityError:
+            except (sqlite3.IntegrityError, psycopg.IntegrityError if psycopg else sqlite3.IntegrityError):
                 flash("That email already has an account. Try signing in.", "error")
     return render_template("auth.html", mode="signup")
 
@@ -166,7 +277,7 @@ def dashboard():
     summary = totals(day)
     entries = db().execute("SELECT * FROM entries WHERE user_id=? AND substr(eaten_at,1,10)=? ORDER BY eaten_at DESC", (uid(), day)).fetchall()
     water_entries = db().execute("SELECT * FROM water WHERE user_id=? AND substr(drank_at,1,10)=? ORDER BY drank_at DESC", (uid(), day)).fetchall()
-    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid(),)).fetchall()
+    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY lower(name)", (uid(),)).fetchall()
     days = [(date.fromisoformat(day) - timedelta(days=i)).isoformat() for i in range(6,-1,-1)]
     weekly = []
     for d in days:
@@ -185,9 +296,9 @@ def foods_page():
             try:
                 db().execute("INSERT INTO foods(user_id,name,serving,calories,protein,carbs,fat) VALUES(?,?,?,?,?,?,?)", (uid(), name, request.form.get("serving", "1 serving")[:80], max(0,int(request.form.get("calories",0))), max(0,float(request.form.get("protein",0))), max(0,float(request.form.get("carbs",0))), max(0,float(request.form.get("fat",0)))))
                 db().commit(); flash("Food saved to your library.", "success")
-            except sqlite3.IntegrityError: flash("A food with that name is already saved.", "error")
+            except (sqlite3.IntegrityError, psycopg.IntegrityError if psycopg else sqlite3.IntegrityError): flash("A food with that name is already saved.", "error")
         return redirect(url_for("foods_page"))
-    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE", (uid(),)).fetchall()
+    foods = db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY lower(name)", (uid(),)).fetchall()
     return render_template("foods.html", foods=foods)
 
 
@@ -257,7 +368,7 @@ def delete_water(water_id):
 def recipes_page():
     if request.method == "POST":
         db().execute("INSERT INTO recipes(user_id,name,ingredients,instructions,servings,calories) VALUES(?,?,?,?,?,?)",(uid(),request.form.get("name","").strip(),request.form.get("ingredients",""),request.form.get("instructions",""),max(1,int(request.form.get("servings",1))),max(0,int(request.form.get("calories",0))))); db().commit(); flash("Recipe saved.","success"); return redirect(url_for("recipes_page"))
-    recipes=db().execute("SELECT * FROM recipes WHERE user_id=? ORDER BY name COLLATE NOCASE",(uid(),)).fetchall()
+    recipes=db().execute("SELECT * FROM recipes WHERE user_id=? ORDER BY lower(name)",(uid(),)).fetchall()
     return render_template("recipes.html", recipes=recipes)
 
 
@@ -288,7 +399,7 @@ def api_summary():
 @app.get("/api/foods")
 @login_required
 def api_foods():
-    rows=db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY name COLLATE NOCASE",(uid(),)).fetchall()
+    rows=db().execute("SELECT * FROM foods WHERE user_id=? ORDER BY lower(name)",(uid(),)).fetchall()
     return jsonify([dict(r) for r in rows])
 
 
@@ -347,7 +458,8 @@ def food_photo_estimate():
         "stream": False,
         "options": {"temperature": 0.2}
     }
-    req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    req = urllib.request.Request(f"{ollama_url}/api/chat", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
             model_data = json.loads(response.read().decode("utf-8"))

@@ -1,0 +1,6 @@
+calories.sqlite3
+calories.sqlite3-*
+outputs/
+work/
+.venv/
+__pycache__/
