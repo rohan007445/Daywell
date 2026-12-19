@@ -33,9 +33,7 @@ if os.environ.get("VERCEL"):
     if not os.environ.get("SECRET_KEY"):
         VERCEL_SETUP_ERRORS.append("SECRET_KEY")
 DB_PATH = os.environ.get("CALORIE_DB", str(BASE_DIR / "calories.sqlite3"))
-app = Flask(__name__)
-app.static_folder = str(BASE_DIR / "public")
-app.static_url_path = ""
+app = Flask(__name__, static_folder=str(BASE_DIR / "public" / "static"), static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY", "dev-only-change-this-before-deploying")
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=8 * 1024 * 1024)
 
