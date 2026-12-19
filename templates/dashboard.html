@@ -22,7 +22,7 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label class="photo-picker">Take a photo or choose an image<input id="food-photo" type="file" name="photo" accept="image/jpeg,image/png,image/webp" capture="environment" required><span class="file-hint">JPEG, PNG, or WebP · under 8 MB</span></label>
       <img id="photo-preview" class="photo-preview" alt="Food photo preview" hidden>
-      <label class="consent-row"><input type="checkbox" name="consent" value="yes" required><span>I agree to send this photo to OpenAI for analysis. Daywell doesn’t save the image.</span></label>
+      <label class="consent-row"><input type="checkbox" name="consent" value="yes" required><span>I agree to analyze this photo using the local model on this computer. Daywell doesn’t save the image or send it to an AI cloud service.</span></label>
       <button id="analyze-photo" class="button secondary" type="submit" disabled>Analyze photo</button>
     </form>
     <p id="photo-status" class="photo-status" role="status" aria-live="polite"></p>

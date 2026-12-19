@@ -292,22 +292,11 @@ def api_foods():
     return jsonify([dict(r) for r in rows])
 
 
-def read_openai_output(response_data):
-    chunks = []
-    for output in response_data.get("output", []):
-        if output.get("type") != "message":
-            continue
-        for part in output.get("content", []):
-            if part.get("type") == "output_text":
-                chunks.append(part.get("text", ""))
-    return response_data.get("output_text") or "".join(chunks)
-
-
 @app.post("/api/food-photo-estimate")
 @login_required
 def food_photo_estimate():
     if request.form.get("consent") != "yes":
-        return jsonify(error="Please consent before sending the photo for analysis."), 400
+        return jsonify(error="Please consent before analyzing the photo on this computer."), 400
     photo = request.files.get("photo")
     if not photo or not photo.filename:
         return jsonify(error="Choose or take a food photo first."), 400
@@ -320,10 +309,6 @@ def food_photo_estimate():
         mime = "image/webp"
     if not mime:
         return jsonify(error="Use a JPEG, PNG, or WebP image."), 400
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
-        return jsonify(error="Photo estimates are not configured yet. Set OPENAI_API_KEY on the server, then restart the app."), 503
-
     schema = {
         "type": "object",
         "properties": {
@@ -356,27 +341,25 @@ def food_photo_estimate():
         "Mention uncertainty such as oil, dressing, recipe, or scale in notes. If no food is clearly visible, return an empty items array and explain."
     )
     payload = {
-        "model": os.environ.get("OPENAI_VISION_MODEL", "gpt-6.3-astra"),
-        "input": [{"role": "user", "content": [
-            {"type": "input_text", "text": prompt},
-            {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", "detail": "high"}
-        ]}],
-        "text": {"format": {"type": "json_schema", "name": "food_photo_estimate", "strict": True, "schema": schema}},
-        "max_output_tokens": 1200
+        "model": os.environ.get("OLLAMA_VISION_MODEL", "gemma3:4b"),
+        "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(raw).decode("ascii")]}],
+        "format": schema,
+        "stream": False,
+        "options": {"temperature": 0.2}
     }
-    req = urllib.request.Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode("utf-8"), headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=45) as response:
+        with urllib.request.urlopen(req, timeout=180) as response:
             model_data = json.loads(response.read().decode("utf-8"))
-        estimate = json.loads(read_openai_output(model_data))
+        estimate = json.loads(model_data.get("message", {}).get("content", "{}"))
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return jsonify(error="The photo analysis service rejected its server key. Check OPENAI_API_KEY."), 502
-        if exc.code == 429:
-            return jsonify(error="The photo analysis service is busy or its usage limit was reached. Try again later."), 503
+        if exc.code == 404:
+            return jsonify(error="The local photo model is not installed yet. In Terminal, run: ollama pull gemma3:4b"), 503
         return jsonify(error="The photo could not be analyzed right now. Try again shortly."), 502
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        return jsonify(error="The photo analysis did not return a usable estimate. Try a clearer photo."), 502
+    except urllib.error.URLError:
+        return jsonify(error="Ollama is not running. Open the Ollama app, then try again."), 503
+    except (TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return jsonify(error="The local model did not return a usable estimate. Try a clearer photo."), 502
 
     if not isinstance(estimate, dict):
         return jsonify(error="The photo analysis did not return a usable estimate. Try a clearer photo."), 502
